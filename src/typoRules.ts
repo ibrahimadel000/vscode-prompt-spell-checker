@@ -520,18 +520,27 @@ export function metaphone(word: string): string {
  */
 const BLOCKED_SPLIT_PARTS = new Set(['st', 'nd', 'rd', 'th', 'mr', 'ms', 'dr', 'vs', 'etc']);
 
-export function splitCompoundWord(word: string, isWordValid: (w: string) => boolean): string | null {
+export function splitCompoundWord(
+    word: string,
+    isWordValid: (w: string) => boolean,
+    isCommonWord?: (w: string) => boolean
+): string | null {
     const lower = word.toLowerCase();
     if (lower.length < 4) return null;
     if (lower === 'alot') return 'a lot';
 
+    const checkPart = (part: string): boolean => {
+        if (BLOCKED_SPLIT_PARTS.has(part)) return false;
+        if (part === 'a' || part === 'i') return true;
+        if (!isWordValid(part)) return false;
+        if (isCommonWord && !isCommonWord(part)) return false;
+        return true;
+    };
+
     for (let i = 2; i <= lower.length - 2; i++) {
         const left = lower.slice(0, i);
         const right = lower.slice(i);
-        if (BLOCKED_SPLIT_PARTS.has(left) || BLOCKED_SPLIT_PARTS.has(right)) {
-            continue;
-        }
-        if ((isWordValid(left) || left === 'a') && isWordValid(right)) {
+        if (checkPart(left) && checkPart(right)) {
             return left + ' ' + right;
         }
     }
@@ -569,6 +578,40 @@ export function levenshteinDistance(a: string, b: string): number {
     }
 
     return matrix[b.length][a.length];
+}
+
+/**
+ * Optimal String Alignment (restricted Damerau-Levenshtein) distance.
+ * Treats adjacent character transpositions (e.g. 'wrold' -> 'world', 'fialed' -> 'failed')
+ * as edit distance 1 instead of 2.
+ */
+export function damerauLevenshteinDistance(a: string, b: string): number {
+    if (a === b) { return 0; }
+    if (a.length === 0) { return b.length; }
+    if (b.length === 0) { return a.length; }
+
+    const lenA = a.length;
+    const lenB = b.length;
+    const d: number[][] = Array.from({ length: lenA + 1 }, () => new Array<number>(lenB + 1));
+
+    for (let i = 0; i <= lenA; i++) { d[i][0] = i; }
+    for (let j = 0; j <= lenB; j++) { d[0][j] = j; }
+
+    for (let i = 1; i <= lenA; i++) {
+        for (let j = 1; j <= lenB; j++) {
+            const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+            d[i][j] = Math.min(
+                d[i - 1][j] + 1,          // deletion
+                d[i][j - 1] + 1,          // insertion
+                d[i - 1][j - 1] + cost    // substitution
+            );
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1); // transposition
+            }
+        }
+    }
+
+    return d[lenA][lenB];
 }
 
 export const BLOCKED_SUGGESTIONS: Set<string> = new Set([

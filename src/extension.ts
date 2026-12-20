@@ -1,5 +1,3 @@
-import * as path from 'path';
-import * as fs from 'fs';
 // 🧩 Extension Entry Point 🧩
 // Activates the AI Chat Spell Assistant extension.
 
@@ -12,7 +10,6 @@ import { UserDictionary } from './userDictionary';
 import { StatusBarManager } from './statusBar';
 import { PromptCheckerPanel } from './promptCheckerWebview';
 import { SelectionCapture } from './selectionCapture';
-import { applyContextualPhraseFixes } from './typoRules';
 import { AIProofreader } from './aiProofreader';
 
 let statusBar: StatusBarManager;
@@ -36,6 +33,7 @@ function getConfig(): ExtensionConfig {
         ignoreFilePaths: cfg.get<boolean>('ignoreFilePaths', true),
         ignoreAllCaps: cfg.get<boolean>('ignoreAllCaps', true),
         maxSuggestions: cfg.get<number>('maxSuggestions', 5),
+        pasteDelayMs: cfg.get<number>('pasteDelayMs', 220),
         diagnosticSeverity: cfg.get<'error' | 'warning' | 'information'>('diagnosticSeverity', 'error'),
         aiProofreader: {
             enabled: aiCfg.enabled ?? true,
@@ -111,13 +109,15 @@ export async function activate(context: vscode.ExtensionContext) {
         targetEditor?: vscode.TextEditor;
         targetRange?: vscode.Range;
         isOsCaptured?: boolean;
+        focusTarget?: string;
+        captureMode?: 'selection' | 'line' | 'none';
     }> {
         const activeEd = editor || vscode.window.activeTextEditor;
 
         // 1️⃣ Priority: OS Global Selection Capture (AI Chat box, webviews, external controls, or editor)
-        // Captures directly from whatever control currently has keyboard focus!
-        // With autoSelectLine=true, if words are selected it copies them; if not, it copies the prompt line.
-        const osCapturedText = await SelectionCapture.captureFromOS(true);
+        // Captures directly from whatever control currently has keyboard focus, plus its UIA focusTarget!
+        const osCaptured = await SelectionCapture.captureFromOSWithMode(true);
+        const osCapturedText = osCaptured.text;
         if (osCapturedText && osCapturedText.trim()) {
             let targetEditor: vscode.TextEditor | undefined;
             let targetRange: vscode.Range | undefined;
@@ -136,10 +136,13 @@ export async function activate(context: vscode.ExtensionContext) {
             }
 
             return {
-                text: osCapturedText.trim(),
+                // Preserve exact leading/trailing spaces (double-click selection in Windows/Chromium includes trailing space)
+                text: osCapturedText,
                 targetEditor,
                 targetRange,
-                isOsCaptured
+                isOsCaptured,
+                focusTarget: osCaptured.focusTarget,
+                captureMode: osCaptured.mode
             };
         }
 
@@ -158,7 +161,7 @@ export async function activate(context: vscode.ExtensionContext) {
             const currentLine = activeEd.document.lineAt(activeEd.selection.active.line);
             if (currentLine && currentLine.text.trim().length > 0) {
                 return {
-                    text: currentLine.text.trim(),
+                    text: currentLine.text,
                     targetEditor: activeEd,
                     targetRange: currentLine.range,
                     isOsCaptured: false
@@ -175,42 +178,13 @@ export async function activate(context: vscode.ExtensionContext) {
         };
     }
 
-
-function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity' | 'copilot' | undefined {
-    if (!storageUri) return undefined;
-    try {
-        const dbPath = path.join(storageUri.fsPath, '..', 'state.vscdb');
-        if (!fs.existsSync(dbPath)) return undefined;
-
-        try {
-            const { DatabaseSync } = require('node:sqlite');
-            const db = new DatabaseSync(dbPath, { readOnly: true });
-            const row = db.prepare("SELECT value FROM ItemTable WHERE key = 'workbench.auxiliarybar.activepanelid'").get();
-            if (row && typeof row.value === 'string') {
-                const val = row.value.toLowerCase();
-                if (val.includes('codex')) return 'codex';
-                if (val.includes('antigravity')) return 'antigravity';
-                if (val.includes('chat')) return 'copilot';
-            }
-        } catch {}
-
-        const buf = fs.readFileSync(dbPath);
-        const marker = Buffer.from('workbench.auxiliarybar.activepanelid');
-        const idx = buf.lastIndexOf(marker);
-        if (idx !== -1) {
-            const snippet = buf.subarray(idx, idx + 100).toString('utf8').toLowerCase();
-            if (snippet.includes('codex')) return 'codex';
-            if (snippet.includes('antigravity')) return 'antigravity';
-        }
-    } catch (e) {}
-    return undefined;
-}
-
     // 💡 Alt+Q: Select text → open Prompt Checker panel with it directly
     const quickFixWord = async (args?: { origin?: string }) => {
         const editor = vscode.window.activeTextEditor;
+        const previousViewColumn = vscode.window.tabGroups.activeTabGroup?.viewColumn;
         const target = await getTargetTextAndRange(editor);
-        const origin = args?.origin || detectActiveChatOrigin(context.storageUri);
+        // Only trust live `when`-clause origin; never guess from stale SQLite state.vscdb
+        const origin = args?.origin;
 
         // Open the Prompt Checker panel with the selected text (or empty if nothing selected)
         PromptCheckerPanel.createOrShow(
@@ -222,7 +196,11 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
             target.text || '',
             target.targetEditor,
             target.targetRange,
-            origin
+            origin,
+            () => diagnosticsProvider.recheckAll(getConfig()),
+            previousViewColumn,
+            target.focusTarget,
+            target.captureMode
         );
     };
 
@@ -233,8 +211,10 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
     // 🚀 Open AI Prompt Spell Checker (Interactive Text Box with Misspellings & Direct Copy)
     const openPromptChecker = async (args?: { origin?: string }) => {
         const editor = vscode.window.activeTextEditor;
+        const previousViewColumn = vscode.window.tabGroups.activeTabGroup?.viewColumn;
         const target = await getTargetTextAndRange(editor);
-        const origin = args?.origin || detectActiveChatOrigin(context.storageUri);
+        // Only trust live `when`-clause origin; never guess from stale SQLite state.vscdb
+        const origin = args?.origin;
 
         PromptCheckerPanel.createOrShow(
             context.extensionUri,
@@ -245,7 +225,11 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
             target.text,
             target.targetEditor,
             target.targetRange,
-            origin
+            origin,
+            () => diagnosticsProvider.recheckAll(getConfig()),
+            previousViewColumn,
+            target.focusTarget,
+            target.captureMode
         );
     };
 
@@ -253,11 +237,10 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
         vscode.commands.registerCommand('spellAssistant.openPromptChecker', openPromptChecker)
     );
 
-    // ✨ 100% AI Smart Fix & Paste (Alt+W)
+    // ⚡ Instant Auto-Fix & Paste (Alt+W) — uses the exact same SymSpell 80k engine as Alt+Q
     const quickFixAndCopy = async () => {
-        // 1. Immediately indicate animated loading state on keypress (never steals focus!)
-        statusBar.showLoading('AI Proofreading prompt...');
-        const statusDisposable = vscode.window.setStatusBarMessage('$(loading~spin) ✨ AI is proofreading & fixing prompt...');
+        statusBar.showLoading('Fixing prompt...');
+        const statusDisposable = vscode.window.setStatusBarMessage('$(loading~spin) ⚡ Fixing prompt...');
 
         try {
             const editor = vscode.window.activeTextEditor;
@@ -271,11 +254,11 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
             }
 
             const currentConfig = getConfig();
-            const result = await aiProofreader.proofread(originalText, currentConfig.aiProofreader);
+            const result = aiProofreader.proofreadLocal(originalText, currentConfig);
             const fixedText = result.fixedText;
 
             // If no changes were needed
-            if (result.changes.length === 0 && fixedText === originalText) {
+            if (fixedText === originalText) {
                 const preview = originalText.length > 35 ? originalText.slice(0, 35) + '...' : originalText;
                 statusBar.showSuccess('Prompt is clean (No typos)', 3000);
                 vscode.window.setStatusBarMessage(`✅ No typos found in: "${preview}"`, 3000);
@@ -289,20 +272,18 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
 
             if (target.targetEditor && target.targetRange) {
                 await target.targetEditor.edit(b => b.replace(target.targetRange!, fixedText));
-                statusBar.showSuccess(`Fixed in editor (${result.providerUsed})`, 4000);
-                vscode.window.setStatusBarMessage(`✨ AI Fixed (${result.providerUsed}): "${previewBefore}" → "${previewAfter}"`, 4000);
+                statusBar.showSuccess(`Fixed in editor (${result.changes.length})`, 3500);
+                vscode.window.setStatusBarMessage(`⚡ Fixed: "${previewBefore}" → "${previewAfter}"`, 4000);
             } else {
-                // Short wait to ensure clipboard write is settled
-                await new Promise(r => setTimeout(r, 60));
-                // Direct OS paste into focused chat box where prompt is already selected
-                await SelectionCapture.pasteToOS(30);
-                statusBar.showSuccess(`Fixed & pasted (${result.providerUsed})`, 4000);
-                vscode.window.setStatusBarMessage(`✨ AI Fixed & pasted (${result.providerUsed}): "${previewAfter}"`, 4000);
+                await new Promise(r => setTimeout(r, 80));
+                await SelectionCapture.pasteToOS(45, false);
+                statusBar.showSuccess(`Fixed & pasted (${result.changes.length})`, 3500);
+                vscode.window.setStatusBarMessage(`⚡ Fixed & pasted: "${previewAfter}"`, 4000);
             }
         } catch (err) {
             console.error('[QuickFixAndCopy] Error:', err);
-            statusBar.showWarning('AI proofreading failed', 3000);
-            vscode.window.setStatusBarMessage('❌ AI proofreading failed.', 3000);
+            statusBar.showWarning('Auto-fix failed', 3000);
+            vscode.window.setStatusBarMessage('❌ Auto-fix failed.', 3000);
         } finally {
             statusDisposable.dispose();
         }
@@ -349,34 +330,22 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
             }
 
             const originalDocText = editor.document.getText();
-            const { text: phraseFixed, count: phraseCount } = applyContextualPhraseFixes(originalDocText);
-            let currentText = phraseFixed;
             const currentConfig = getConfig();
-            const misspellings = spellEngine.findMisspellings(currentText, currentConfig);
+            const result = aiProofreader.proofreadLocal(originalDocText, currentConfig);
 
-            if (misspellings.length === 0 && phraseCount === 0) {
+            if (result.fixedText === originalDocText) {
                 vscode.window.showInformationMessage('✅ No typos found! Document is clean.');
                 return;
             }
 
-            let fixedText = currentText;
-            const sortedMisspellings = [...misspellings].sort((a, b) => b.start - a.start);
-            let wordFixCount = 0;
-            for (const m of sortedMisspellings) {
-                if (m.suggestions.length > 0 && m.suggestions[0] !== m.word) {
-                    fixedText = fixedText.slice(0, m.start) + m.suggestions[0] + fixedText.slice(m.end);
-                    wordFixCount++;
-                }
-            }
-
-            const totalFixed = phraseCount + wordFixCount;
             const fullRange = new vscode.Range(
                 editor.document.positionAt(0),
                 editor.document.positionAt(originalDocText.length)
             );
 
-            await editor.edit(builder => builder.replace(fullRange, fixedText));
+            await editor.edit(builder => builder.replace(fullRange, result.fixedText));
             diagnosticsProvider.checkDocument(editor.document, currentConfig);
+            const totalFixed = Math.max(1, result.changes.length);
             vscode.window.showInformationMessage(`⚡ Fixed ${totalFixed} typo(s) across document.`);
         })
     );
@@ -409,11 +378,118 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
                 await userDictionary.addWord(word);
                 spellEngine.addWordToChecker(word);
                 vscode.window.showInformationMessage('Added "' + word + '" to dictionary.');
+                diagnosticsProvider.recheckAll(getConfig());
+            }
+        })
+    );
 
+    // Ignore word for this session only
+    context.subscriptions.push(
+        vscode.commands.registerCommand('spellAssistant.ignoreWordSession', (word?: string) => {
+            if (!word) {
                 const editor = vscode.window.activeTextEditor;
-                if (editor) {
-                    diagnosticsProvider.checkDocument(editor.document, getConfig());
+                if (editor && !editor.selection.isEmpty) {
+                    word = editor.document.getText(editor.selection);
                 }
+            }
+            if (word) {
+                spellEngine.ignoreWordForSession(word);
+                vscode.window.setStatusBarMessage(`Ignored "${word}" for this session.`, 3000);
+                diagnosticsProvider.recheckAll(getConfig());
+            }
+        })
+    );
+
+    // Manage custom dictionary (view / add / remove words)
+    context.subscriptions.push(
+        vscode.commands.registerCommand('spellAssistant.manageDictionary', async () => {
+            const words = userDictionary.getAllWords();
+            const addItem: vscode.QuickPickItem = {
+                label: '$(add) Add a new word...',
+                description: 'Save a word permanently to your dictionary'
+            };
+            const items: vscode.QuickPickItem[] = [
+                addItem,
+                ...words.map(w => ({
+                    label: `$(trash) ${w}`,
+                    description: 'Select to remove from dictionary'
+                }))
+            ];
+
+            const picked = await vscode.window.showQuickPick(items, {
+                placeHolder: words.length > 0
+                    ? `Manage Custom Dictionary (${words.length} saved word${words.length === 1 ? '' : 's'})`
+                    : 'Your custom dictionary is empty — add a word'
+            });
+
+            if (!picked) {
+                return;
+            }
+
+            if (picked === addItem) {
+                const newWord = await vscode.window.showInputBox({
+                    prompt: 'Enter a word to add to your dictionary',
+                    placeHolder: 'e.g. myprojectname'
+                });
+                if (newWord && newWord.trim()) {
+                    const clean = newWord.trim();
+                    await userDictionary.addWord(clean);
+                    spellEngine.addWordToChecker(clean);
+                    diagnosticsProvider.recheckAll(getConfig());
+                    vscode.window.showInformationMessage(`Added "${clean}" to dictionary.`);
+                }
+                return;
+            }
+
+            const wordToRemove = picked.label.replace(/^\$\(trash\)\s*/, '').trim();
+            if (wordToRemove) {
+                await userDictionary.removeWord(wordToRemove);
+                spellEngine.removeWordFromChecker(wordToRemove);
+                diagnosticsProvider.recheckAll(getConfig());
+                vscode.window.showInformationMessage(`Removed "${wordToRemove}" from dictionary.`);
+            }
+        })
+    );
+
+    // Status bar Quick Pick menu
+    context.subscriptions.push(
+        vscode.commands.registerCommand('spellAssistant.statusBarMenu', async () => {
+            const currentCfg = getConfig();
+            const picked = await vscode.window.showQuickPick(
+                [
+                    {
+                        label: '$(sparkle) Open Prompt Checker',
+                        description: 'Alt+Q',
+                        action: 'open'
+                    },
+                    {
+                        label: '$(wand) Quick Fix All Typos in Editor',
+                        description: 'Alt+W',
+                        action: 'fixAll'
+                    },
+                    {
+                        label: '$(book) Manage Custom Dictionary',
+                        description: `${userDictionary.getAllWords().length} word(s)`,
+                        action: 'dict'
+                    },
+                    {
+                        label: currentCfg.enabled ? '$(circle-slash) Disable Spell Checking' : '$(check) Enable Spell Checking',
+                        description: currentCfg.enabled ? 'Currently On' : 'Currently Off',
+                        action: 'toggle'
+                    }
+                ],
+                { placeHolder: 'AI Chat Spell Assistant' }
+            );
+
+            if (!picked) return;
+            if (picked.action === 'open') {
+                await openPromptChecker();
+            } else if (picked.action === 'fixAll') {
+                await vscode.commands.executeCommand('spellAssistant.quickFixAll');
+            } else if (picked.action === 'dict') {
+                await vscode.commands.executeCommand('spellAssistant.manageDictionary');
+            } else if (picked.action === 'toggle') {
+                await vscode.commands.executeCommand('spellAssistant.toggle');
             }
         })
     );
@@ -423,16 +499,16 @@ function detectActiveChatOrigin(storageUri?: vscode.Uri): 'codex' | 'antigravity
         vscode.workspace.onDidChangeConfiguration(event => {
             if (event.affectsConfiguration('spellAssistant')) {
                 const newConfig = getConfig();
-                statusBar.update(newConfig.enabled);
-
-                if (newConfig.enabled) {
-                    for (const doc of vscode.workspace.textDocuments) {
-                        if (diagnosticsProvider.isTargetDocument(doc, newConfig)) {
-                            diagnosticsProvider.checkDocument(doc, newConfig);
-                        }
-                    }
+                if (event.affectsConfiguration('spellAssistant.extraKnownWords')) {
+                    spellEngine.updateExtraWords([...DEFAULT_DEV_WORDS, ...newConfig.extraKnownWords]);
+                }
+                const activeEd = vscode.window.activeTextEditor;
+                diagnosticsProvider.recheckAll(newConfig);
+                if (activeEd) {
+                    const count = diagnosticsProvider.getDiagnosticCount(activeEd.document.uri);
+                    statusBar.update(newConfig.enabled, count, diagnosticsProvider.isTargetDocument(activeEd.document, newConfig));
                 } else {
-                    diagnosticsProvider.clearAll();
+                    statusBar.update(newConfig.enabled);
                 }
             }
         })

@@ -100,8 +100,8 @@ export function shouldSkipWord(
     // Contains digits (e.g. v2, win32)
     if (/\d/.test(word)) { return true; }
 
-    // ALL CAPS short words / acronyms (e.g. API, HTTP, URL, IDE)
-    if (word === word.toUpperCase() && word.length <= 6) { return true; }
+    // ALL CAPS short words / acronyms (e.g. API, HTTP, URL, IDE) — respect ignoreAllCaps setting
+    if (options.ignoreAllCaps && word === word.toUpperCase() && word.length <= 6) { return true; }
 
     // camelCase / snake_case identifiers
     if (options.ignoreCamelCase && looksLikeIdentifier(word)) { return true; }

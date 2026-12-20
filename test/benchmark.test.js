@@ -421,6 +421,81 @@ async function runTests() {
         assert.ok(res.fixedText.includes("process_order"));
     });
 
+    // ─── 14. SymSpell 80k Corpus & Regression Tests ─────────────────
+    console.log('\n📌 Category 14: SymSpell 80k Corpus & Regression Tests');
+    const ai = new AIProofreader(engine);
+
+    const generalTypos = [
+        ['completly', 'completely'],
+        ['soluton', 'solution'],
+        ['probem', 'problem'],
+        ['remvoe', 'remove'],
+        ['wrold', 'world'],
+        ['queston', 'question'],
+        ['alwys', 'always'],
+        ['enviroment', 'environment'],
+        ['availble', 'available'],
+        ['possibl', 'possible'],
+        ['importnt', 'important'],
+        ['resturant', 'restaurant'],
+        ['seperatly', 'separately'],
+        ['generte', 'generate'],
+        ['diffrent', 'different']
+    ];
+    for (const [typo, expected] of generalTypos) {
+        await test(`SymSpell 80k: ${typo} -> ${expected}`, () => {
+            const res = engine.findMisspellings(typo, config);
+            assert.ok(res.length > 0, `Expected "${typo}" to be flagged`);
+            assert.strictEqual(res[0].suggestions[0], expected);
+        });
+    }
+
+    await test('ignoreAllCaps: false flags uppercase typos while true skips them', () => {
+        const cfgFalse = { ...config, ignoreAllCaps: false };
+        const cfgTrue = { ...config, ignoreAllCaps: true };
+        assert.strictEqual(engine.findMisspellings('TEH', cfgFalse).length, 1);
+        assert.strictEqual(engine.findMisspellings('TEH', cfgTrue).length, 0);
+    });
+
+    await test('AIProofreader LCS diff handles word splits without shifting later words', () => {
+        const diff = ai._computeWordChanges('i have alot of bugs today', 'I have a lot of bugs today', 'test');
+        assert.deepStrictEqual(diff.map(d => [d.original, d.fixed]), [['i', 'I'], ['alot', 'a lot']]);
+    });
+
+    await test('AIProofreader skips overlapping LanguageTool matches safely', async () => {
+        const origFetch = global.fetch;
+        global.fetch = async () => ({
+            ok: true,
+            json: async () => ({
+                matches: [
+                    { offset: 0, length: 5, replacements: [{ value: 'There' }], message: 'm1' },
+                    { offset: 3, length: 4, replacements: [{ value: 'is' }], message: 'm2-overlap' },
+                    { offset: 9, length: 4, replacements: [{ value: 'test' }], message: 'm3' }
+                ]
+            })
+        });
+        try {
+            const res = await ai.proofread('their is tset', { enabled: true, provider: 'languagetool' });
+            assert.strictEqual(res.fixedText, 'theiss test');
+        } finally {
+            global.fetch = origFetch;
+        }
+    });
+
+    await test('Warm cached suggestion scan stays under 5ms', () => {
+        const sample = 'can u fix this fucntion resposne becuase the soluton is completly broken';
+        engine.findMisspellings(sample, config); // warm cache
+        const t0 = performance.now();
+        engine.findMisspellings(sample, config);
+        const elapsed = performance.now() - t0;
+        assert.ok(elapsed < 5, `Expected warm scan < 5ms, got ${elapsed.toFixed(2)}ms`);
+    });
+
+    await test('proofreadLocal preserves trailing and leading spaces from double-click selection', () => {
+        assert.strictEqual(ai.proofreadLocal('completly ', config).fixedText, 'completely ');
+        assert.strictEqual(ai.proofreadLocal(' soluton ', config).fixedText, ' solution ');
+    });
+
     console.log(`\n==================================================`);
     console.log(`📊 Benchmark Summary: ${passed} Passed, ${failed} Failed`);
     console.log(`==================================================\n`);

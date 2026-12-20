@@ -45,6 +45,7 @@ export interface ExtensionConfig {
     ignoreFilePaths: boolean;
     ignoreAllCaps: boolean;
     maxSuggestions: number;
+    pasteDelayMs?: number;
     diagnosticSeverity?: 'error' | 'warning' | 'information';
     aiProofreader?: AIProofreaderConfig;
 }

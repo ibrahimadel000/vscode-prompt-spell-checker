@@ -3,7 +3,7 @@
 // to predict user intent, grammar, collocations, and slang beyond hardcoded dictionary lists.
 
 import * as vscode from 'vscode';
-import { AIProofreaderConfig, ProofreadChange, ProofreadResult } from './types';
+import { AIProofreaderConfig, ExtensionConfig, ProofreadChange, ProofreadResult } from './types';
 import { applyContextualPhraseFixes } from './typoRules';
 import { SpellEngine } from './spellEngine';
 
@@ -25,7 +25,8 @@ export class AIProofreader {
     public async proofread(
         text: string,
         config?: AIProofreaderConfig,
-        token?: vscode.CancellationToken
+        token?: vscode.CancellationToken,
+        extensionConfig?: ExtensionConfig
     ): Promise<ProofreadResult> {
         const start = Date.now();
         const cfg: AIProofreaderConfig = config ?? {
@@ -46,17 +47,15 @@ export class AIProofreader {
 
         // If explicitly configured for local offline engine, skip all APIs
         if (cfg.enabled === false || cfg.provider === 'local-fallback') {
-            const localResult = this._proofreadLocalFallback(text);
-            return {
-                ...localResult,
-                durationMs: Date.now() - start
-            };
+            return this.proofreadLocal(text, extensionConfig);
         }
 
         let apiResult: Omit<ProofreadResult, 'durationMs'> | null = null;
+        const attemptedProviders: string[] = [];
 
         // 🌟 1. Primary: VS Code native Language Model (Copilot / vscode.lm)
         if (cfg.provider === 'vscode-lm' || (cfg.provider === 'auto' && this._hasVsCodeLm())) {
+            attemptedProviders.push('vscode.lm');
             try {
                 // Send RAW original text directly to AI for full context & intent
                 apiResult = await this._proofreadWithVsCodeLm(text, token);
@@ -64,16 +63,20 @@ export class AIProofreader {
                 console.warn('[AIProofreader] vscode.lm error or unavailable:', err);
             }
         }
+
         // 🌟 2. Custom LLM endpoint if configured (Ollama, Groq, OpenAI)
-        else if (cfg.provider === 'custom-llm' && cfg.customEndpoint) {
+        if (!apiResult && cfg.provider === 'custom-llm' && cfg.customEndpoint) {
+            attemptedProviders.push('custom-llm');
             try {
                 apiResult = await this._proofreadWithCustomLlm(text, cfg, token);
             } catch (err) {
                 console.warn('[AIProofreader] Custom LLM error:', err);
             }
         }
-        // 🌟 3. LanguageTool REST API if selected
-        else if (cfg.provider === 'languagetool') {
+
+        // 🌟 3. LanguageTool REST API (selected directly OR true fallback in 'auto' mode)
+        if (!apiResult && (cfg.provider === 'languagetool' || cfg.provider === 'auto')) {
+            attemptedProviders.push('LanguageTool');
             try {
                 apiResult = await this._proofreadWithLanguageTool(text, cfg.languageToolEndpoint);
             } catch (err) {
@@ -83,7 +86,7 @@ export class AIProofreader {
 
         // If the AI API succeeded with valid corrections, return it directly!
         if (apiResult && apiResult.fixedText && this._isValidProofreadResult(text, apiResult.fixedText)) {
-            const allChanges = this._computeWordChanges(text, apiResult.fixedText, 'AI Language Model');
+            const allChanges = this._computeWordChanges(text, apiResult.fixedText, apiResult.providerUsed);
             return {
                 originalText: text,
                 fixedText: apiResult.fixedText,
@@ -93,12 +96,12 @@ export class AIProofreader {
             };
         }
 
-        // Fallback ONLY when API failed or permission was explicitly cancelled
-        const fallbackResult = this._proofreadLocalFallback(text);
+        // Fallback ONLY when all online providers failed or were unavailable
+        const fallbackResult = this._proofreadLocalFallback(text, extensionConfig);
         return {
             ...fallbackResult,
-            providerUsed: cfg.provider === 'auto' 
-                ? 'Local Offline Engine (Copilot unavailable)' 
+            providerUsed: cfg.provider === 'auto'
+                ? `Local Offline Engine (${attemptedProviders.length ? attemptedProviders.join(' & ') + ' unavailable' : 'offline'})`
                 : `Offline Fallback (${cfg.provider} failed)`,
             durationMs: Date.now() - start
         };
@@ -122,7 +125,10 @@ export class AIProofreader {
         }
 
         // 45-second generous generation timeout (never rushing user permission prompt)
-        const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 45000));
+        let timeoutHandle: NodeJS.Timeout | undefined;
+        const timeoutPromise = new Promise<null>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve(null), 45000);
+        });
 
         const runLm = async (): Promise<Omit<ProofreadResult, 'durationMs'> | null> => {
             try {
@@ -185,7 +191,13 @@ export class AIProofreader {
             }
         };
 
-        return Promise.race([runLm(), timeoutPromise]);
+        try {
+            return await Promise.race([runLm(), timeoutPromise]);
+        } finally {
+            if (timeoutHandle) {
+                clearTimeout(timeoutHandle);
+            }
+        }
     }
 
     /**
@@ -222,13 +234,24 @@ export class AIProofreader {
 
             const matches = [...data.matches].sort((a: any, b: any) => b.offset - a.offset);
             let fixedText = text;
+            let lastAppliedOffset = text.length;
             const changes: ProofreadChange[] = [];
 
             for (const m of matches) {
-                if (m.replacements && m.replacements.length > 0) {
+                if (
+                    typeof m.offset !== 'number' ||
+                    typeof m.length !== 'number' ||
+                    m.offset < 0 ||
+                    m.offset + m.length > lastAppliedOffset
+                ) {
+                    // Skip invalid or overlapping matches so splicing never corrupts text
+                    continue;
+                }
+                if (m.replacements && m.replacements.length > 0 && typeof m.replacements[0].value === 'string') {
                     const originalWord = text.slice(m.offset, m.offset + m.length);
                     const replacement = m.replacements[0].value;
                     fixedText = fixedText.slice(0, m.offset) + replacement + fixedText.slice(m.offset + m.length);
+                    lastAppliedOffset = m.offset;
                     changes.unshift({
                         original: originalWord,
                         fixed: replacement,
@@ -261,9 +284,9 @@ export class AIProofreader {
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 45000);
 
-        if (token) {
-            token.onCancellationRequested(() => controller.abort());
-        }
+        const cancelDisposable = token
+            ? token.onCancellationRequested(() => controller.abort())
+            : undefined;
 
         try {
             const headers: Record<string, string> = {
@@ -307,17 +330,54 @@ export class AIProofreader {
                 providerUsed: `Custom LLM (${config.customModel || 'endpoint'})`
             };
         } finally {
+            cancelDisposable?.dispose();
             clearTimeout(timeout);
         }
     }
 
     /**
-     * Local Tier 1 fallback when offline or APIs are unreachable
+     * Unified instant local proofreader (SymSpell 80k + contextual phrase rules).
+     * Guaranteed 100% identical to the #1 Best Match suggestions shown in Alt+Q.
      */
-    private _proofreadLocalFallback(text: string): Omit<ProofreadResult, 'durationMs'> {
-        const { text: phraseFixed, count: pCount } = applyContextualPhraseFixes(text);
+    public proofreadLocal(
+        text: string,
+        extensionConfig?: ExtensionConfig,
+        ignoredWords?: Set<string>
+    ): ProofreadResult {
+        const start = Date.now();
+        if (!text || !text.trim()) {
+            return {
+                originalText: text,
+                fixedText: text,
+                changes: [],
+                providerUsed: 'Local SymSpell Engine',
+                durationMs: 0
+            };
+        }
+        const local = this._proofreadLocalFallback(text, extensionConfig, ignoredWords);
+        return {
+            ...local,
+            durationMs: Date.now() - start
+        };
+    }
+
+    /**
+     * Local Tier 1 engine (SymSpell 80k + contextual rules)
+     */
+    private _proofreadLocalFallback(
+        text: string,
+        extensionConfig?: ExtensionConfig,
+        ignoredWords?: Set<string>
+    ): Omit<ProofreadResult, 'durationMs'> {
+        // Preserve exact leading/trailing whitespace so double-click selections (e.g. "completly ")
+        // never eat the space before the next word when pasted back.
+        const leadingWs = text.match(/^\s*/)?.[0] || '';
+        const trailingWs = text.match(/\s*$/)?.[0] || '';
+        const coreText = text.slice(leadingWs.length, text.length - trailingWs.length);
+
+        const { text: phraseFixed, count: pCount } = applyContextualPhraseFixes(coreText);
         let finalText = phraseFixed;
-        const misspellings = this._spellEngine.findMisspellings(finalText, {
+        const effectiveConfig: ExtensionConfig = extensionConfig ?? {
             enabled: true,
             checkOnType: true,
             debounceMs: 300,
@@ -329,19 +389,23 @@ export class AIProofreader {
             ignoreFilePaths: true,
             ignoreAllCaps: true,
             maxSuggestions: 5
-        });
+        };
+        const misspellings = this._spellEngine.findMisspellings(finalText, effectiveConfig);
 
         const sorted = [...misspellings].sort((a, b) => b.start - a.start);
         const changes: ProofreadChange[] = [];
 
         for (const m of sorted) {
+            if (ignoredWords && ignoredWords.has(m.word.toLowerCase())) {
+                continue;
+            }
             if (m.suggestions && m.suggestions.length > 0 && m.suggestions[0] !== m.word) {
                 changes.unshift({ original: m.word, fixed: m.suggestions[0], reason: 'Spelling suggestion' });
                 finalText = finalText.slice(0, m.start) + m.suggestions[0] + finalText.slice(m.end);
             }
         }
 
-        const wordDiffs = this._computeWordChanges(text, finalText, 'Contextual & Spelling Fix');
+        const wordDiffs = this._computeWordChanges(coreText, finalText, 'Contextual & Spelling Fix');
         const finalChanges = wordDiffs.length > 0 ? wordDiffs : changes;
 
         if (finalChanges.length === 0 && pCount > 0) {
@@ -350,26 +414,74 @@ export class AIProofreader {
 
         return {
             originalText: text,
-            fixedText: finalText,
+            fixedText: leadingWs + finalText + trailingWs,
             changes: finalChanges,
             providerUsed: 'Local Offline Engine'
         };
     }
 
     /**
-     * Computes word-level diff changes between original and fixed text
+     * Computes word-level diff changes using LCS alignment so word splits/merges
+     * (e.g. "alot" -> "a lot") never shift subsequent unchanged words into bogus diffs.
      */
     private _computeWordChanges(original: string, fixed: string, reason: string): ProofreadChange[] {
         const origWords = original.split(/\s+/).filter(Boolean);
         const fixedWords = fixed.split(/\s+/).filter(Boolean);
-        const changes: ProofreadChange[] = [];
+        const m = origWords.length;
+        const n = fixedWords.length;
 
-        const minLen = Math.min(origWords.length, fixedWords.length);
-        for (let i = 0; i < minLen; i++) {
-            if (origWords[i].toLowerCase() !== fixedWords[i].toLowerCase() || origWords[i] !== fixedWords[i]) {
+        if (m === 0 && n === 0) return [];
+
+        // Fast exact-equal path
+        if (m === n) {
+            const changes: ProofreadChange[] = [];
+            for (let i = 0; i < m; i++) {
+                if (origWords[i] !== fixedWords[i]) {
+                    changes.push({ original: origWords[i], fixed: fixedWords[i], reason });
+                }
+            }
+            return changes;
+        }
+
+        // LCS DP table on exact words (bounded to avoid huge memory on giant docs)
+        if (m * n > 250000) {
+            return original !== fixed ? [{ original: 'prompt', fixed: 'corrected prompt', reason }] : [];
+        }
+
+        const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+        for (let i = m - 1; i >= 0; i--) {
+            for (let j = n - 1; j >= 0; j--) {
+                if (origWords[i] === fixedWords[j]) {
+                    dp[i][j] = dp[i + 1][j + 1] + 1;
+                } else {
+                    dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+                }
+            }
+        }
+
+        const changes: ProofreadChange[] = [];
+        let i = 0;
+        let j = 0;
+        while (i < m || j < n) {
+            if (i < m && j < n && origWords[i] === fixedWords[j]) {
+                i++;
+                j++;
+                continue;
+            }
+            const origChunk: string[] = [];
+            const fixedChunk: string[] = [];
+            while (i < m || j < n) {
+                if (i < m && j < n && origWords[i] === fixedWords[j]) break;
+                if (i < m && (j === n || dp[i + 1][j] >= dp[i][j + 1])) {
+                    origChunk.push(origWords[i++]);
+                } else if (j < n) {
+                    fixedChunk.push(fixedWords[j++]);
+                }
+            }
+            if (origChunk.length > 0 || fixedChunk.length > 0) {
                 changes.push({
-                    original: origWords[i],
-                    fixed: fixedWords[i],
+                    original: origChunk.join(' '),
+                    fixed: fixedChunk.join(' '),
                     reason
                 });
             }

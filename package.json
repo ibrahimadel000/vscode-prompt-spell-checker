@@ -1,8 +1,8 @@
 {
   "name": "ai-chat-spell-assistant",
   "displayName": "AI Chat Spell Assistant",
-  "description": "Intelligent spell & prompt corrector for AI coding assistant chats (Copilot, Claude, ChatGPT, Antigravity). Instant auto-fix & interactive review.",
-  "version": "0.6.8",
+  "description": "Instant typo & spell fixer for AI chats (Antigravity, Cursor, Codex & VS Code AI Chat).",
+  "version": "0.7.0",
   "publisher": "ibrahim-adel",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -79,6 +79,21 @@
         "category": "Spell Assistant"
       },
       {
+        "command": "spellAssistant.manageDictionary",
+        "title": "Manage Custom Dictionary (Add / Remove Words)",
+        "category": "Spell Assistant"
+      },
+      {
+        "command": "spellAssistant.ignoreWordSession",
+        "title": "Ignore Word for This Session",
+        "category": "Spell Assistant"
+      },
+      {
+        "command": "spellAssistant.statusBarMenu",
+        "title": "Open Spell Assistant Menu",
+        "category": "Spell Assistant"
+      },
+      {
         "command": "spellAssistant.aiProofread",
         "title": "AI Predict & Proofread Prompt",
         "category": "Spell Assistant",
@@ -118,16 +133,52 @@
     "keybindings": [
       {
         "command": "spellAssistant.quickFixWord",
+        "key": "alt+q"
+      },
+      {
+        "command": "spellAssistant.quickFixWord",
         "key": "alt+q",
-        "when": "activeAuxiliary == 'workbench.view.extension.codexSecondaryViewContainer' || activeViewlet == 'workbench.view.extension.codexViewContainer' || webviewId == 'chatgpt.sidebarSecondaryView' || webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarView' || chatSessionType == 'openai-codex'",
+        "when": "editorFocus && !editorTextFocus",
         "args": {
-          "origin": "codex"
+          "origin": "webview-editor"
         }
       },
       {
         "command": "spellAssistant.quickFixWord",
         "key": "alt+q",
-        "when": "activeAuxiliary == 'antigravity.agentViewContainerId' || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
+        "when": "editorTextFocus",
+        "args": {
+          "origin": "editor"
+        }
+      },
+      {
+        "command": "spellAssistant.quickFixWord",
+        "key": "alt+q",
+        "when": "sideBarFocus",
+        "args": {
+          "origin": "sidebar"
+        }
+      },
+      {
+        "command": "spellAssistant.quickFixWord",
+        "key": "alt+q",
+        "when": "auxiliaryBarFocus",
+        "args": {
+          "origin": "auxiliaryBar"
+        }
+      },
+      {
+        "command": "spellAssistant.quickFixWord",
+        "key": "alt+q",
+        "when": "panelFocus",
+        "args": {
+          "origin": "panel"
+        }
+      },
+      {
+        "command": "spellAssistant.quickFixWord",
+        "key": "alt+q",
+        "when": "(auxiliaryBarFocus && activeAuxiliary == 'antigravity.agentViewContainerId') || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
         "args": {
           "origin": "antigravity"
         }
@@ -143,29 +194,17 @@
       {
         "command": "spellAssistant.quickFixWord",
         "key": "alt+q",
-        "when": "editorTextFocus",
+        "when": "(sideBarFocus && (webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarView')) || focusedView == 'chatgpt.sidebarView'",
         "args": {
-          "origin": "editor"
+          "origin": "codex-primary"
         }
       },
       {
         "command": "spellAssistant.quickFixWord",
-        "key": "alt+q"
-      },
-      {
-        "command": "spellAssistant.openPromptChecker",
-        "key": "ctrl+alt+s",
-        "when": "activeAuxiliary == 'workbench.view.extension.codexSecondaryViewContainer' || activeViewlet == 'workbench.view.extension.codexViewContainer' || webviewId == 'chatgpt.sidebarSecondaryView' || webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarView' || chatSessionType == 'openai-codex'",
+        "key": "alt+q",
+        "when": "(auxiliaryBarFocus && (webviewId == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarSecondaryView')) || focusedView == 'chatgpt.sidebarSecondaryView'",
         "args": {
-          "origin": "codex"
-        }
-      },
-      {
-        "command": "spellAssistant.openPromptChecker",
-        "key": "ctrl+alt+s",
-        "when": "activeAuxiliary == 'antigravity.agentViewContainerId' || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
-        "args": {
-          "origin": "antigravity"
+          "origin": "codex-secondary"
         }
       },
       {
@@ -174,23 +213,135 @@
       },
       {
         "command": "spellAssistant.openPromptChecker",
-        "key": "shift+alt+q",
-        "when": "activeAuxiliary == 'workbench.view.extension.codexSecondaryViewContainer' || activeViewlet == 'workbench.view.extension.codexViewContainer' || webviewId == 'chatgpt.sidebarSecondaryView' || webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarView' || chatSessionType == 'openai-codex'",
+        "key": "ctrl+alt+s",
+        "when": "editorFocus && !editorTextFocus",
         "args": {
-          "origin": "codex"
+          "origin": "webview-editor"
         }
       },
       {
         "command": "spellAssistant.openPromptChecker",
-        "key": "shift+alt+q",
-        "when": "activeAuxiliary == 'antigravity.agentViewContainerId' || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
+        "key": "ctrl+alt+s",
+        "when": "sideBarFocus",
+        "args": {
+          "origin": "sidebar"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "auxiliaryBarFocus",
+        "args": {
+          "origin": "auxiliaryBar"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "panelFocus",
+        "args": {
+          "origin": "panel"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "(auxiliaryBarFocus && activeAuxiliary == 'antigravity.agentViewContainerId') || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
         "args": {
           "origin": "antigravity"
         }
       },
       {
         "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "inChat || chatInputHasFocus || chatFocus || focusedView == 'workbench.panel.chat.view.copilot' || focusedView == 'workbench.panel.chat'",
+        "args": {
+          "origin": "copilot"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "(sideBarFocus && (webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarView')) || focusedView == 'chatgpt.sidebarView'",
+        "args": {
+          "origin": "codex-primary"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "ctrl+alt+s",
+        "when": "(auxiliaryBarFocus && (webviewId == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarSecondaryView')) || focusedView == 'chatgpt.sidebarSecondaryView'",
+        "args": {
+          "origin": "codex-secondary"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
         "key": "shift+alt+q"
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "editorFocus && !editorTextFocus",
+        "args": {
+          "origin": "webview-editor"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "sideBarFocus",
+        "args": {
+          "origin": "sidebar"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "auxiliaryBarFocus",
+        "args": {
+          "origin": "auxiliaryBar"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "panelFocus",
+        "args": {
+          "origin": "panel"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "(auxiliaryBarFocus && activeAuxiliary == 'antigravity.agentViewContainerId') || antigravity.agentSidePanel.isFocused || antigravity.isAgentModeInputBoxFocused || focusedView == 'antigravity.agentSidePanel' || focusedView == 'antigravity.agentPanel'",
+        "args": {
+          "origin": "antigravity"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "inChat || chatInputHasFocus || chatFocus || focusedView == 'workbench.panel.chat.view.copilot' || focusedView == 'workbench.panel.chat'",
+        "args": {
+          "origin": "copilot"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "(sideBarFocus && (webviewId == 'chatgpt.sidebarView' || focusedView == 'chatgpt.sidebarView')) || focusedView == 'chatgpt.sidebarView'",
+        "args": {
+          "origin": "codex-primary"
+        }
+      },
+      {
+        "command": "spellAssistant.openPromptChecker",
+        "key": "shift+alt+q",
+        "when": "(auxiliaryBarFocus && (webviewId == 'chatgpt.sidebarSecondaryView' || focusedView == 'chatgpt.sidebarSecondaryView')) || focusedView == 'chatgpt.sidebarSecondaryView'",
+        "args": {
+          "origin": "codex-secondary"
+        }
       },
       {
         "command": "spellAssistant.quickFixAndCopy",
@@ -218,6 +369,11 @@
           "type": "number",
           "default": 300,
           "description": "Delay in ms before checking after typing."
+        },
+        "spellAssistant.pasteDelayMs": {
+          "type": "number",
+          "default": 220,
+          "description": "Delay in ms to wait for chat input focus before pasting fixed text back (increase on slower systems)."
         },
         "spellAssistant.extraKnownWords": {
           "type": "array",

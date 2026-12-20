@@ -1,6 +1,8 @@
-// 🧩 Selection Capture via OS Keystroke 🧩
-// Captures selected text from ANY focused control in VS Code (including AI Chat webview, inputs, etc.)
-// by simulating Ctrl+C at the OS level, exactly like desktop spell assistants.
+// 🧩 Selection Capture via OS Keystroke + Windows UI Automation Focus Restoration 🧩
+// Captures selected text from ANY focused control in VS Code / Antigravity (including Codex,
+// Antigravity Chat, Copilot Chat, Claude Code, Cline, or any webview iframe) by simulating
+// Ctrl+C at the OS level, recording the exact Windows UIA focus rectangle, and restoring
+// focus directly into the originating input control before pasting back.
 
 import * as vscode from 'vscode';
 import * as path from 'path';
@@ -21,29 +23,42 @@ export class SelectionCapture {
     }
 
     /**
-     * Attempts to capture whatever text is currently highlighted in the active OS window / control.
-     * Works seamlessly in webview inputs (like AI Chat), terminals, and editors.
-     * If nothing is highlighted, optionally tries selecting the line (Shift+Home) to capture the prompt.
+     * Attempts to capture whatever text is currently highlighted in the active OS window / control,
+     * along with whether it came from an explicit user selection ('selection') or auto-line copy ('line'),
+     * and the Windows UI Automation focusTarget descriptor of the active input control.
      */
-    public static async captureFromOS(autoSelectLine: boolean = true): Promise<string> {
+    public static async captureFromOSWithMode(autoSelectLine: boolean = true): Promise<{
+        text: string;
+        mode: 'selection' | 'line' | 'none';
+        focusTarget?: string;
+    }> {
         const platform = process.platform;
         if (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux') {
-            return '';
+            return { text: '', mode: 'none' };
         }
         if (platform === 'win32' && !SelectionCapture._helperPath) {
-            return '';
+            return { text: '', mode: 'none' };
         }
+
+        let capturedFocusTarget: string | undefined;
 
         const runKeystroke = (action: 'copy' | 'copy-line'): Promise<void> => {
             return new Promise<void>((resolve) => {
                 if (platform === 'win32') {
-                    const args = action === 'copy-line' ? ['--copy-line'] : [];
-                    execFile(SelectionCapture._helperPath!, args, (err) => {
+                    const args = action === 'copy-line'
+                        ? ['--copy-line', '--capture-focus']
+                        : ['--capture-focus'];
+                    execFile(SelectionCapture._helperPath!, args, (err, stdout) => {
                         if (err) { console.warn('[SelectionCapture] Win helper error:', err); }
+                        if (stdout && typeof stdout === 'string') {
+                            const match = stdout.match(/FOCUS_TARGET:([^\r\n]+)/);
+                            if (match && match[1]) {
+                                capturedFocusTarget = match[1].trim();
+                            }
+                        }
                         resolve();
                     });
                 } else if (platform === 'darwin') {
-                    // macOS AppleScript via System Events
                     const script = action === 'copy-line'
                         ? 'tell application "System Events" to key code 123 using {shift down, command down}\ntell application "System Events" to keystroke "c" using {command down}'
                         : 'tell application "System Events" to keystroke "c" using {command down}';
@@ -52,7 +67,6 @@ export class SelectionCapture {
                         resolve();
                     });
                 } else if (platform === 'linux') {
-                    // Linux via xdotool if available
                     const cmd = action === 'copy-line'
                         ? 'xdotool key --clearmodifiers shift+Home ctrl+c'
                         : 'xdotool key --clearmodifiers ctrl+c';
@@ -98,41 +112,56 @@ export class SelectionCapture {
             // 1. Try regular Ctrl+C / Cmd+C (if user already highlighted text)
             let text = await runCopyHelper('copy');
             if (text && text.trim()) {
-                return text;
+                return { text, mode: 'selection', focusTarget: capturedFocusTarget };
             }
 
             // 2. If nothing selected and autoSelectLine is true, try selecting line then copy
             if (autoSelectLine) {
                 text = await runCopyHelper('copy-line');
                 if (text && text.trim()) {
-                    return text;
+                    return { text, mode: 'line', focusTarget: capturedFocusTarget };
                 }
             }
 
-            // If nothing was copied, restore previous clipboard content
+            return { text: '', mode: 'none', focusTarget: capturedFocusTarget };
+        } catch (e) {
+            console.error('[SelectionCapture] Capture failed:', e);
+            return { text: '', mode: 'none' };
+        } finally {
+            // Always restore the user's previous clipboard so capture never clobbers it
             try {
                 await vscode.env.clipboard.writeText(prevClipboard);
             } catch {}
-
-            return '';
-        } catch (e) {
-            console.error('[SelectionCapture] Capture failed:', e);
-            return '';
         }
     }
 
     /**
-     * Simulates paste at the OS level (Ctrl+V on Windows/Linux, Cmd+V on macOS).
-     * Pastes the current clipboard content directly over the active selection in whatever
-     * control currently has focus (e.g. Antigravity chat input, editor, etc.).
+     * Backward-compatible string wrapper around captureFromOSWithMode.
      */
-    public static async pasteToOS(delayMs: number = 30, replaceSelection: boolean = false): Promise<boolean> {
+    public static async captureFromOS(autoSelectLine: boolean = true): Promise<string> {
+        const result = await SelectionCapture.captureFromOSWithMode(autoSelectLine);
+        return result.text;
+    }
+
+    /**
+     * Simulates paste at the OS level (Ctrl+V on Windows/Linux, Cmd+V on macOS).
+     * On Windows, when `focusTarget` is supplied, restores focus directly into the originating
+     * input element (via Windows UI Automation SetFocus with a safe coordinate fallback for
+     * cross-origin Electron webview iframes like Codex in Antigravity) before pasting.
+     */
+    public static async pasteToOS(
+        delayMs: number = 30,
+        replaceSelection: boolean = false,
+        focusTarget?: string,
+        captureMode?: 'selection' | 'line' | 'none'
+    ): Promise<boolean> {
         const platform = process.platform;
         if (platform !== 'win32' && platform !== 'darwin' && platform !== 'linux') {
             return false;
         }
 
-        if (delayMs > 0) {
+        // On Windows, copy_selection.exe handles --delay natively; avoid sleeping twice.
+        if (platform !== 'win32' && delayMs > 0) {
             await new Promise((r) => setTimeout(r, delayMs));
         }
 
@@ -142,7 +171,13 @@ export class SelectionCapture {
                     resolve(false);
                     return;
                 }
-                const args = [replaceSelection ? '--replace-paste' : '--paste'];
+                const pasteFlag = replaceSelection
+                    ? '--replace-paste'
+                    : (captureMode === 'line' ? '--line-paste' : '--paste');
+                const args = [pasteFlag];
+                if (focusTarget) {
+                    args.push('--focus-target', focusTarget);
+                }
                 if (delayMs > 0) {
                     args.push('--delay', delayMs.toString());
                 }
@@ -176,58 +211,98 @@ export class SelectionCapture {
     }
 
     /**
-     * Pastes clipboard content directly back into the AI Chat box where text was selected from:
-     * 1) If OpenAI Codex is present (commands/extension registered), focuses Codex Chat
-     * 2) If running in Antigravity IDE, focuses Antigravity Chat
-     * 3) Otherwise, focuses standard VS Code / Copilot Chat
-     * 4) Simulates Ctrl+A + Ctrl+V to cleanly replace the old prompt line in the chat box
+     * Pastes clipboard content directly back into the AI Chat box where text was selected from.
+     * Combines VS Code workbench pane focus commands with OS-level Windows UI Automation focus
+     * restoration so cross-origin webview iframes (Codex, Cline, Claude Code, Copilot, Antigravity)
+     * reliably receive focus and paste cleanly without wiping unrelated text.
      */
-    public static async pasteToChat(origin?: string, delayMs: number = 30): Promise<boolean> {
-        try {
-            const isAntigravity = /antigravity/i.test(vscode.env.appName || '');
-            let target = origin;
-
-            if (!target) {
-                const allCommands = await vscode.commands.getCommands(true);
-                const hasCodex = allCommands.includes('chatgpt.openSidebar') || allCommands.includes('chatgpt.sidebarView.focus');
-                if (hasCodex && !isAntigravity) {
-                    target = 'codex';
-                } else if (isAntigravity) {
-                    target = 'antigravity';
-                } else {
-                    target = 'copilot';
-                }
-            }
-
-            if (target === 'codex') {
-                // Focus OpenAI Codex Chat
+    public static async pasteToChat(
+        origin?: string,
+        delayMs: number = 30,
+        replaceAll: boolean = false,
+        focusWaitMs: number = 220,
+        previousViewColumn?: vscode.ViewColumn,
+        focusTarget?: string,
+        captureMode?: 'selection' | 'line' | 'none'
+    ): Promise<boolean> {
+        const focusEditorGroupByColumn = async (col?: vscode.ViewColumn) => {
+            const cmds = [
+                'workbench.action.focusFirstEditorGroup',
+                'workbench.action.focusSecondEditorGroup',
+                'workbench.action.focusThirdEditorGroup',
+                'workbench.action.focusFourthEditorGroup',
+                'workbench.action.focusFifthEditorGroup',
+                'workbench.action.focusSixthEditorGroup',
+                'workbench.action.focusSeventhEditorGroup',
+                'workbench.action.focusEighthEditorGroup'
+            ];
+            const idx = typeof col === 'number' && col >= 1 && col <= cmds.length ? col - 1 : -1;
+            if (idx >= 0) {
                 try {
-                    await vscode.commands.executeCommand('chatgpt.openSidebar');
+                    await vscode.commands.executeCommand(cmds[idx]);
+                    return;
+                } catch {}
+            }
+            try {
+                await vscode.commands.executeCommand('workbench.action.focusActiveEditorGroup');
+            } catch {}
+        };
+
+        try {
+            if (origin === 'codex-primary' || origin === 'codex') {
+                // Codex in Primary (Left) Sidebar (default in Antigravity / Cursor / VS Code Activity Bar)
+                try {
+                    await vscode.commands.executeCommand('workbench.action.focusSideBar');
                 } catch {}
                 try {
-                    await vscode.commands.executeCommand('workbench.view.extension.codexSecondaryViewContainer');
+                    await vscode.commands.executeCommand('chatgpt.sidebarView.focus');
+                } catch {}
+            } else if (origin === 'codex-secondary') {
+                // Codex explicitly in Secondary (Right) Sidebar
+                try {
+                    await vscode.commands.executeCommand('workbench.action.focusAuxiliaryBar');
                 } catch {}
                 try {
                     await vscode.commands.executeCommand('chatgpt.sidebarSecondaryView.focus');
-                } catch {
-                    try {
-                        await vscode.commands.executeCommand('chatgpt.sidebarView.focus');
-                    } catch {}
-                }
-            } else if (target === 'antigravity') {
-                // Focus Antigravity Chat
-                try {
-                    await vscode.commands.executeCommand('antigravity.openChatView');
                 } catch {}
+            } else if (origin === 'sidebar') {
+                // Universal Primary Sidebar focus (Codex, Cline, Roo Code, Continue, Claude Code, Copilot, etc.)
                 try {
-                    await vscode.commands.executeCommand('antigravity.toggleChatFocus');
-                } catch {
+                    await vscode.commands.executeCommand('workbench.action.focusSideBar');
+                } catch {}
+            } else if (origin === 'auxiliaryBar') {
+                // Universal Secondary Sidebar focus
+                try {
+                    await vscode.commands.executeCommand('workbench.action.focusAuxiliaryBar');
+                } catch {}
+            } else if (origin === 'panel') {
+                // Universal Bottom Panel focus
+                try {
+                    await vscode.commands.executeCommand('workbench.action.focusPanel');
+                } catch {}
+            } else if (origin === 'webview-editor') {
+                // Codex / Claude Code / Copilot opened as an Editor Tab Webview
+                await focusEditorGroupByColumn(previousViewColumn);
+            } else if (origin === 'antigravity') {
+                // Antigravity Agent Panel (Right Sidebar)
+                let focused = false;
+                try {
+                    await vscode.commands.executeCommand('antigravity.agentSidePanel.focus');
+                    focused = true;
+                } catch {}
+                if (!focused) {
                     try {
-                        await vscode.commands.executeCommand('antigravity.agentSidePanel.focus');
+                        await vscode.commands.executeCommand('workbench.action.focusAuxiliaryBar');
+                        focused = true;
                     } catch {}
                 }
-            } else {
-                // Focus VS Code / Copilot Chat
+                if (!focused) {
+                    try {
+                        await vscode.commands.executeCommand('antigravity.toggleChatFocus');
+                    } catch {}
+                }
+            } else if (origin === 'copilot') {
+                // VS Code / Copilot Native Chat
                 try {
                     await vscode.commands.executeCommand('workbench.action.chat.focusInput');
                 } catch {
@@ -236,14 +311,15 @@ export class SelectionCapture {
                     } catch {}
                 }
             }
+            // If origin is undefined, do NOT force-open any other chat; UIA focusTarget will restore the exact input.
         } catch (e) {
             console.warn('[SelectionCapture] Error focusing chat:', e);
         }
 
-        // Wait 220ms for DOM focus transition into the chat input
-        await new Promise((r) => setTimeout(r, 220));
+        // Wait for DOM & webview iframe layout transition before restoring OS/UIA input focus
+        await new Promise((r) => setTimeout(r, Math.max(0, focusWaitMs)));
 
-        // Simulate OS-level Ctrl+A + Ctrl+V to replace the selected prompt in the chat box
-        return SelectionCapture.pasteToOS(delayMs, true);
+        // Restore exact OS/UIA input focus (crucial for cross-origin webview iframes like Codex) and paste
+        return SelectionCapture.pasteToOS(delayMs, replaceAll, focusTarget, captureMode);
     }
 }

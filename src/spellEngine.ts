@@ -22,9 +22,11 @@ import {
     splitCompoundWord,
     matchCase,
     levenshteinDistance,
+    damerauLevenshteinDistance,
     BLOCKED_SUGGESTIONS,
     findContextualErrors
 } from './typoRules';
+import { SymSpellEngine } from './symSpell';
 
 const nspell = require('nspell');
 
@@ -36,10 +38,14 @@ type NSpellInstance = {
 
 export class SpellEngine {
     private checker: NSpellInstance | null = null;
+    private symSpell: SymSpellEngine = new SymSpellEngine(2, 7, 30000);
+    private suggestionCache: Map<string, string[]> = new Map();
+    private readonly maxCacheSize = 4096;
     private ready: Promise<void>;
     private userDictionary: UserDictionary;
     private extensionPath: string;
     private extraWords: Set<string> = new Set();
+    private sessionIgnored: Set<string> = new Set();
     private metaphoneIndex: Map<string, string[]> = new Map();
 
     constructor(userDictionary: UserDictionary, extensionPath: string, extraKnownWords: string[] = []) {
@@ -90,10 +96,10 @@ export class SpellEngine {
                 this.checker!.add(word);
             }
 
-            // Build Metaphone reverse index from frequent words & dictionary words (length 3-16)
+            // Build Metaphone reverse index from frequent words & lowercase (non-proper-noun) dictionary words (length 3-16)
             this.metaphoneIndex.clear();
             const cleanDicWords = dic.split('\n')
-                .map(l => l.split('/')[0].trim().toLowerCase())
+                .map(l => l.split('/')[0].trim())
                 .filter(w => /^[a-z]{3,16}$/.test(w));
 
             // First index frequent words
@@ -122,7 +128,12 @@ export class SpellEngine {
                 }
             }
 
-            console.log('[Spell Assistant] Dictionary loaded and indexed successfully from: ' + dictDir);
+            // Load real 80k Google Web Trillion English frequency dictionary for SymSpell
+            const symLoaded = await this.symSpell.loadFromExtensionPath(this.extensionPath);
+            console.log(
+                '[Spell Assistant] Dictionary loaded from: ' + dictDir +
+                (symLoaded ? ' | SymSpell 80k corpus ready' : ' | SymSpell corpus missing (using local fallback)')
+            );
         } catch (error) {
             console.error('[Spell Assistant] Failed to load dictionary:', error);
         }
@@ -137,9 +148,72 @@ export class SpellEngine {
     }
 
     addWordToChecker(word: string): void {
+        const lower = word.toLowerCase().trim();
+        if (!lower) return;
         if (this.checker) {
-            this.checker.add(word.toLowerCase());
+            this.checker.add(lower);
+            this.suggestionCache.clear();
         }
+    }
+
+    updateExtraWords(words: string[]): void {
+        const nextSet = new Set<string>();
+        for (const w of words) {
+            const lower = w.toLowerCase().trim();
+            if (lower) {
+                nextSet.add(lower);
+            }
+        }
+        // Remove words that are no longer in extraWords (unless in userDictionary)
+        if (this.checker && typeof (this.checker as any).remove === 'function') {
+            for (const oldWord of this.extraWords) {
+                if (!nextSet.has(oldWord) && !this.userDictionary.hasWord(oldWord)) {
+                    (this.checker as any).remove(oldWord);
+                }
+            }
+        }
+        this.extraWords = nextSet;
+        if (this.checker) {
+            for (const w of this.extraWords) {
+                this.checker.add(w);
+            }
+        }
+        this.suggestionCache.clear();
+    }
+
+    removeWordFromChecker(word: string): void {
+        const lower = word.toLowerCase().trim();
+        if (!lower) return;
+        this.sessionIgnored.delete(lower);
+        if (this.checker && typeof (this.checker as any).remove === 'function') {
+            (this.checker as any).remove(lower);
+        }
+        this.suggestionCache.clear();
+    }
+
+    ignoreWordForSession(word: string): void {
+        const lower = word.toLowerCase().trim();
+        if (!lower) return;
+        this.sessionIgnored.add(lower);
+    }
+
+    isIgnoredForSession(word: string): boolean {
+        return this.sessionIgnored.has(word.toLowerCase().trim());
+    }
+
+    /**
+     * Real corpus frequency score (0..100000) backed by 80k English Google Web Trillion data,
+     * falling back to local priority table for contractions/dev terms.
+     */
+    private getFrequencyScore(word: string): number {
+        const lower = word.toLowerCase();
+        if (this.symSpell.isLoaded()) {
+            const corpusScore = this.symSpell.getScore(lower);
+            if (corpusScore > 0) {
+                return corpusScore;
+            }
+        }
+        return getWordFrequency(lower);
     }
 
     findMisspellings(text: string, config: ExtensionConfig): Misspelling[] {
@@ -199,6 +273,9 @@ export class SpellEngine {
                 continue;
             }
             if (this.extraWords.has(normalized) || this.extraWords.has(word.toLowerCase())) {
+                continue;
+            }
+            if (this.sessionIgnored.has(normalized) || this.sessionIgnored.has(word.toLowerCase())) {
                 continue;
             }
 
@@ -262,6 +339,13 @@ export class SpellEngine {
     ): string[] {
         if (!this.checker) { return []; }
 
+        // Fast LRU cache lookup (repeated typos return in ~0.01ms)
+        const cacheKey = `${word}|${normalized}|${isMissingApostrophe ? 1 : 0}|${maxSuggestions}|${prevWord}|${nextWord}`;
+        const cached = this.suggestionCache.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+
         const rawCandidates = new Set<string>();
         const repeatedCandidateSet = new Set<string>();
         const vowelCandidateSet = new Set<string>();
@@ -290,24 +374,45 @@ export class SpellEngine {
             rawCandidates.add(CONTRACTION_MAP[normalized]);
         }
 
-        // 3. Glued compound words (e.g. infront -> in front, alot -> a lot)
-        const compoundSplit = splitCompoundWord(normalized, (w) => this.checker!.correct(w));
+        // 3. Glued compound words — only when BOTH halves are common English words
+        const compoundSplit = splitCompoundWord(
+            normalized,
+            (w) => this.checker!.correct(w),
+            (w) => this.symSpell.isLoaded() ? this.symSpell.getScore(w) >= 55000 : getWordFrequency(w) >= 2500
+        );
         if (compoundSplit) {
             rawCandidates.add(compoundSplit);
         }
 
-        // 4. Phonetic Metaphone matching from dictionary (e.g. tannes -> tennis, spller -> speller)
-        const wordMeta = metaphone(normalized);
-        if (wordMeta && this.metaphoneIndex.has(wordMeta)) {
-            for (const match of this.metaphoneIndex.get(wordMeta)!) {
-                if (Math.abs(match.length - normalized.length) <= 2) {
-                    rawCandidates.add(match);
-                    phoneticCandidateSet.add(match.toLowerCase());
+        // 4. Universal SymSpell O(1) edit-distance-1 & edit-distance-2 lookup over 80k real corpus
+        let symCount = 0;
+        if (this.symSpell.isLoaded()) {
+            const symMatches = this.symSpell.lookup(normalized, 25, 2);
+            symCount = symMatches.length;
+            for (const m of symMatches) {
+                rawCandidates.add(m.term);
+                if (CONTRACTION_MAP[m.term]) {
+                    rawCandidates.add(CONTRACTION_MAP[m.term]);
                 }
             }
         }
 
-        // 5. Vowel mutations (e.g. 'dant' -> 'dont' -> "don't", 'pley' -> 'play')
+        // 5. Phonetic Metaphone matching (filtered by edit distance so unrelated words don't leak in)
+        const wordMeta = metaphone(normalized);
+        const maxPhoneticDist = normalized.length >= 7 ? 3 : 2;
+        if (wordMeta && this.metaphoneIndex.has(wordMeta)) {
+            for (const match of this.metaphoneIndex.get(wordMeta)!) {
+                if (Math.abs(match.length - normalized.length) <= 2) {
+                    const d = damerauLevenshteinDistance(normalized, match);
+                    if (d <= maxPhoneticDist) {
+                        rawCandidates.add(match);
+                        phoneticCandidateSet.add(match.toLowerCase());
+                    }
+                }
+            }
+        }
+
+        // 6. Vowel mutations (e.g. 'dant' -> 'dont' -> "don't", 'pley' -> 'play')
         const vowelMutations = getVowelMutations(normalized);
         for (const vm of vowelMutations) {
             if (this.checker.correct(vm) || CONTRACTION_MAP[vm]) {
@@ -320,7 +425,7 @@ export class SpellEngine {
             }
         }
 
-        // 6. Letter transpositions (e.g. 'teh' -> 'the')
+        // 7. Letter transpositions (e.g. 'teh' -> 'the')
         const transpositions = getTranspositions(normalized);
         for (const tr of transpositions) {
             if (this.checker.correct(tr) || CONTRACTION_MAP[tr]) {
@@ -333,13 +438,15 @@ export class SpellEngine {
             }
         }
 
-        // 7. Hunspell engine suggestions
-        const hunspellSuggestions = this.checker.suggest(word);
-        for (const hs of hunspellSuggestions) {
-            rawCandidates.add(hs);
-            const lowerHs = hs.toLowerCase();
-            if (CONTRACTION_MAP[lowerHs]) {
-                rawCandidates.add(CONTRACTION_MAP[lowerHs]);
+        // 8. Hunspell fallback ONLY when SymSpell is unavailable or found very few candidates
+        if (!this.symSpell.isLoaded() || symCount < 5 || word.includes("'")) {
+            const hunspellSuggestions = this.checker.suggest(word);
+            for (const hs of hunspellSuggestions) {
+                rawCandidates.add(hs);
+                const lowerHs = hs.toLowerCase();
+                if (CONTRACTION_MAP[lowerHs]) {
+                    rawCandidates.add(CONTRACTION_MAP[lowerHs]);
+                }
             }
         }
 
@@ -355,9 +462,22 @@ export class SpellEngine {
             }
         }
 
-        // 9. Google Bayesian Frequency & Context Scoring
+        // 9. Edit-Distance-First Bayesian Frequency & Context Scoring
         const scoredCandidates: { candidate: string; score: number }[] = [];
         const cleanNormalized = normalized.replace(/'/g, '');
+        const commonTypoList = COMMON_TYPOS[normalized]?.map(w => w.toLowerCase()) || [];
+
+        // Check if we have any strong distance-1 single-word match (so compound splits don't override real words)
+        let hasStrongEdit1Word = false;
+        for (const candidate of candidates) {
+            const normCand = candidate.toLowerCase();
+            if (normCand.includes(' ') || BLOCKED_SUGGESTIONS.has(normCand)) continue;
+            const cleanCand = normCand.replace(/'/g, '');
+            if (damerauLevenshteinDistance(cleanNormalized, cleanCand) === 1 && this.getFrequencyScore(normCand) >= 2000) {
+                hasStrongEdit1Word = true;
+                break;
+            }
+        }
 
         for (const candidate of candidates) {
             const normCand = candidate.toLowerCase();
@@ -365,46 +485,77 @@ export class SpellEngine {
                 continue;
             }
 
-            let score = getWordFrequency(normCand);
+            const cleanCand = normCand.replace(/['\s]/g, '');
+            const dist = damerauLevenshteinDistance(cleanNormalized, cleanCand);
+            const freq = this.getFrequencyScore(normCand);
+
+            // Base score: real 80k Google Web Trillion log-frequency (0..100000)
+            let score = freq;
+
+            // Primary tier: edit distance dominates over frequency/heuristics
+            // (transpositions count as distance 1 via Damerau-Levenshtein).
+            // Skip distance penalty for repeated-letter compressions (e.g. 'sooooo' -> 'so').
+            if (repeatedCandidateSet.has(normCand)) {
+                score += 650000;
+            } else if (dist === 0) {
+                score += 220000;
+            } else if (dist === 1) {
+                score += 200000;
+            } else if (dist === 2) {
+                score += 80000;
+            } else {
+                score -= (dist - 2) * 60000;
+            }
+
+            // Slight tie-breaker when first letter matches (users rarely mistype the first character)
+            if (cleanNormalized[0] && cleanCand[0] === cleanNormalized[0]) {
+                score += 12000;
+            }
+
+            // Slight tie-breaker when last letter matches (helps 'wrold'->'world', 'anoter'->'another')
+            if (cleanNormalized.length > 2 && cleanCand[cleanCand.length - 1] === cleanNormalized[cleanNormalized.length - 1]) {
+                score += 5000;
+            }
 
             // Exact typo map bonus
-            if (COMMON_TYPOS[normalized]?.map(w => w.toLowerCase()).includes(normCand)) {
-                score += 500000;
+            if (commonTypoList.includes(normCand)) {
+                score += 600000;
             }
 
             // Contraction map bonus
             if (CONTRACTION_MAP[normalized]?.toLowerCase() === normCand) {
-                score += 600000;
+                score += 700000;
             }
 
-            // Compound word split bonus
+            // Compound word split bonus: only compete strongly if NO strong distance-1 single word exists
             if (compoundSplit && compoundSplit.toLowerCase() === normCand) {
-                score += 450000;
+                if (hasStrongEdit1Word) {
+                    score -= 120000;
+                } else {
+                    const parts = normCand.split(' ');
+                    const avgFreq = parts.reduce((acc, p) => acc + this.getFrequencyScore(p), 0) / parts.length;
+                    score += Math.min(80000, Math.round(avgFreq * 0.6));
+                }
             }
 
-            // Repeated letter squashing bonus
-            if (repeatedCandidateSet.has(normCand)) {
-                score += 550000;
-            }
-
-            // Phonetic match bonus
+            // Phonetic match bonus (gentle tie-breaker, never overrides a much more common word)
             if (phoneticCandidateSet.has(normCand)) {
-                score += 250000;
+                score += 8000;
             }
 
-            // Vowel mutation bonus
+            // Vowel mutation bonus (gentle tie-breaker)
             if (vowelCandidateSet.has(normCand)) {
-                score += 80000;
+                score += 5000;
             }
 
-            // Transposition bonus
+            // Transposition bonus (gentle tie-breaker — already rewarded as dist=1)
             if (transpositionCandidateSet.has(normCand)) {
-                score += 100000;
+                score += 5000;
             }
 
             // Missing apostrophe priority
             if (isMissingApostrophe && candidate.includes("'")) {
-                score += 150000;
+                score += 200000;
             }
 
             // Bigram collocation context bonus
@@ -435,13 +586,6 @@ export class SpellEngine {
                 }
             }
 
-            // Distance penalty (ignoring apostrophes)
-            const cleanCand = normCand.replace(/['\s]/g, '');
-            const dist = levenshteinDistance(cleanNormalized, cleanCand);
-            if (dist > 1) {
-                score -= (dist - 1) * 20000;
-            }
-
             scoredCandidates.push({
                 candidate: matchCase(word, candidate),
                 score
@@ -466,6 +610,13 @@ export class SpellEngine {
             }
         }
 
+        if (this.suggestionCache.size >= this.maxCacheSize) {
+            const oldestKey = this.suggestionCache.keys().next().value;
+            if (oldestKey !== undefined) {
+                this.suggestionCache.delete(oldestKey);
+            }
+        }
+        this.suggestionCache.set(cacheKey, finalSuggestions);
         return finalSuggestions;
     }
 

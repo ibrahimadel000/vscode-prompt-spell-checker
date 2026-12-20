@@ -87,7 +87,7 @@ Standard spell checkers only scan open files in your workspace—they completely
 
 - **Code Shield™:** Never ruins code identifiers. Leaves `camelCase`, `snake_case`, inline backticks, API endpoints, and terminal flags untouched.
 - **Context-Aware:** Detects real words used in the wrong context (e.g., `loose connection` → `lose connection`).
-- **100% Local & Private:** Runs entirely on your local machine with zero external network requests. Your prompts and private code never leave your computer.
+- **Hybrid Speed & Privacy:** Live squigglies and suggestions run **100% locally** via a SymSpell 80k English frequency engine + `nspell` (`< 1 ms` cached). For `Alt+W` / **Fix & Paste**, `auto` mode uses your IDE's native model (`vscode.lm`) and falls back to LanguageTool API — or set `spellAssistant.aiProofreader.provider` to `"local-fallback"` for zero network requests, or `"custom-llm"` for local Ollama / Groq / OpenAI.
 - **Universal Editor Support:** Works across Cursor, VS Code, Antigravity IDE, Windsurf, Git commit inputs, and Markdown files.
 
 ---

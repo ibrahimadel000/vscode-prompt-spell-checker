@@ -13,6 +13,7 @@ export class DiagnosticsProvider implements vscode.Disposable {
     private engine: SpellEngine;
     private debounceTimers: Map<string, NodeJS.Timeout> = new Map();
     private disposables: vscode.Disposable[] = [];
+    private getConfig?: () => ExtensionConfig;
 
     public onDiagnosticsUpdated?: (doc: vscode.TextDocument, count: number) => void;
 
@@ -27,6 +28,8 @@ export class DiagnosticsProvider implements vscode.Disposable {
     }
 
     activate(getConfig: () => ExtensionConfig): void {
+        this.getConfig = getConfig;
+
         this.disposables.push(
             vscode.workspace.onDidOpenTextDocument(doc => {
                 const config = getConfig();
@@ -40,25 +43,26 @@ export class DiagnosticsProvider implements vscode.Disposable {
             vscode.workspace.onDidChangeTextDocument(event => {
                 const config = getConfig();
                 if (config.enabled && config.checkOnType && this.isTargetDocument(event.document, config)) {
-                    this.debouncedCheck(event.document, config);
+                    this.debouncedCheck(event.document, config.debounceMs);
                 }
             })
         );
 
         this.disposables.push(
             vscode.workspace.onDidCloseTextDocument(doc => {
+                const key = doc.uri.toString();
+                const existing = this.debounceTimers.get(key);
+                if (existing) {
+                    clearTimeout(existing);
+                    this.debounceTimers.delete(key);
+                }
                 this.diagnosticCollection.delete(doc.uri);
-                this.debounceTimers.delete(doc.uri.toString());
             })
         );
 
         const config = getConfig();
         if (config.enabled) {
-            for (const doc of vscode.workspace.textDocuments) {
-                if (this.isTargetDocument(doc, config)) {
-                    this.checkDocument(doc, config);
-                }
-            }
+            this.recheckAll(config);
         }
     }
 
@@ -70,7 +74,19 @@ export class DiagnosticsProvider implements vscode.Disposable {
         return config.targetLanguages.includes(doc.languageId);
     }
 
-    private debouncedCheck(doc: vscode.TextDocument, config: ExtensionConfig): void {
+    public recheckAll(config: ExtensionConfig): void {
+        if (!config.enabled) {
+            this.clearAll();
+            return;
+        }
+        for (const doc of vscode.workspace.textDocuments) {
+            if (this.isTargetDocument(doc, config)) {
+                this.checkDocument(doc, config);
+            }
+        }
+    }
+
+    private debouncedCheck(doc: vscode.TextDocument, debounceMs: number): void {
         const key = doc.uri.toString();
         const existing = this.debounceTimers.get(key);
         if (existing) {
@@ -78,8 +94,14 @@ export class DiagnosticsProvider implements vscode.Disposable {
         }
         const timer = setTimeout(() => {
             this.debounceTimers.delete(key);
-            this.checkDocument(doc, config);
-        }, config.debounceMs);
+            if (doc.isClosed || !this.getConfig) {
+                return;
+            }
+            const freshConfig = this.getConfig();
+            if (freshConfig.enabled && this.isTargetDocument(doc, freshConfig)) {
+                this.checkDocument(doc, freshConfig);
+            }
+        }, debounceMs);
         this.debounceTimers.set(key, timer);
     }
 
@@ -119,6 +141,10 @@ export class DiagnosticsProvider implements vscode.Disposable {
     }
 
     clearAll(): void {
+        for (const timer of this.debounceTimers.values()) {
+            clearTimeout(timer);
+        }
+        this.debounceTimers.clear();
         this.diagnosticCollection.clear();
     }
 

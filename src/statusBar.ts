@@ -13,7 +13,7 @@ export class StatusBarManager implements vscode.Disposable {
 
     constructor() {
         this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-        this.item.command = 'spellAssistant.openPromptChecker';
+        this.item.command = 'spellAssistant.statusBarMenu';
         this.update(true);
         this.item.show();
     }

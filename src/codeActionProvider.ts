@@ -24,11 +24,13 @@ export class SpellCodeActionProvider implements vscode.CodeActionProvider {
         _token: vscode.CancellationToken
     ): vscode.CodeAction[] {
         const actions: vscode.CodeAction[] = [];
+        let hasSpellDiagnostic = false;
 
         for (const diagnostic of context.diagnostics) {
             if (diagnostic.source !== DIAGNOSTIC_SOURCE) {
                 continue;
             }
+            hasSpellDiagnostic = true;
 
             const word = document.getText(diagnostic.range);
 
@@ -66,7 +68,22 @@ export class SpellCodeActionProvider implements vscode.CodeActionProvider {
             addAction.diagnostics = [diagnostic];
             actions.push(addAction);
 
-            // "⚡ Auto-fix all typos in document" action
+            // "Ignore for this session" action
+            const ignoreAction = new vscode.CodeAction(
+                `Ignore "${word}" for this session`,
+                vscode.CodeActionKind.QuickFix
+            );
+            ignoreAction.command = {
+                command: 'spellAssistant.ignoreWordSession',
+                title: `Ignore "${word}" for this session`,
+                arguments: [word],
+            };
+            ignoreAction.diagnostics = [diagnostic];
+            actions.push(ignoreAction);
+        }
+
+        if (hasSpellDiagnostic) {
+            // "⚡ Auto-fix all typos in document" action (once)
             const autoFixAll = new vscode.CodeAction(
                 '⚡ Auto-fix all typos in document',
                 vscode.CodeActionKind.QuickFix
@@ -77,7 +94,7 @@ export class SpellCodeActionProvider implements vscode.CodeActionProvider {
             };
             actions.push(autoFixAll);
 
-            // "🔍 Open in AI Prompt Checker" action
+            // "🔍 Open in AI Prompt Checker" action (once)
             const openChecker = new vscode.CodeAction(
                 '🔍 Open in AI Prompt Checker...',
                 vscode.CodeActionKind.QuickFix
