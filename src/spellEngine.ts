@@ -30,6 +30,27 @@ import { SymSpellEngine } from './symSpell';
 
 const nspell = require('nspell');
 
+// Common everyday chat & developer words that Hunspell (dictionary-en) rejects in lowercase
+// (e.g. dictionary-en only has uppercase "OK", causing lowercase "ok" to be auto-corrected to "of").
+const BUILTIN_CHAT_WORDS = new Set<string>([
+    'ok', 'okay', 'bro', 'pls', 'plz', 'thx', 'ty', 'btw', 'imo', 'tbh', 'fyi', 'idk', 'nvm', 'asap',
+    'lol', 'lmao', 'yep', 'yup', 'nope', 'yeah', 'yea', 'nah', 'hey', 'yo', 'vs', 'etc', 'eg', 'ie',
+    'id', 'ids', 'ui', 'ux', 'uiux', 'ai', 'ml', 'db', 'os', 'ip', 'pr', 'prs', 'qa', 'ci', 'cd',
+    'js', 'ts', 'py', 'api', 'apis', 'cli', 'ide', 'llm', 'llms', 'sdk', 'url', 'urls', 'app', 'apps',
+    'dev', 'prod', 'env', 'repo', 'repos', 'config', 'configs', 'auth',
+    'codex', 'cursor', 'antigravity', 'copilot', 'claude', 'chatgpt', 'gemini',
+    'vscode', 'vsix', 'ovsx', 'vsce', 'npm', 'npx', 'pnpm', 'yarn', 'tsx', 'jsx',
+    'css', 'html', 'json', 'yaml', 'yml', 'sql', 'regex', 'localhost', 'github', 'gitlab',
+    'docker', 'k8s', 'powershell', 'bash', 'zsh', 'wsl', 'macos', 'linux', 'windows',
+    'electron', 'chromium', 'webview', 'sidebar', 'toolbar', 'statusbar', 'textarea',
+    'checkbox', 'dropdown', 'tooltip', 'modal', 'mcp', 'rag', 'oauth', 'jwt', 'cors', 'crud',
+    'graphql', 'grpc', 'webhook', 'webhooks', 'websocket', 'websockets', 'monorepo',
+    'backend', 'frontend', 'fullstack', 'devops', 'todo', 'todos', 'fixme', 'readme',
+    'changelog', 'gitignore', 'tsconfig', 'dockerfile', 'async', 'await', 'const', 'enum', 'enums',
+    'param', 'params', 'arg', 'args', 'prop', 'props', 'attr', 'attrs', 'func', 'fn', 'var',
+    'stdout', 'stderr', 'stdin', 'eof', 'nan'
+]);
+
 type NSpellInstance = {
     correct: (word: string) => boolean;
     suggest: (word: string) => string[];
@@ -87,6 +108,10 @@ export class SpellEngine {
                 this.checker!.add(word);
             }
 
+            // Register built-in chat & dev words (including lowercase 'ok') so Hunspell never mangles them
+            for (const word of BUILTIN_CHAT_WORDS) {
+                this.checker!.add(word);
+            }
             // Add extra default dev words
             for (const word of this.extraWords) {
                 this.checker!.add(word);
@@ -270,6 +295,9 @@ export class SpellEngine {
                 continue;
             }
             if (this.userDictionary.hasWord(normalized) || this.userDictionary.hasWord(word.toLowerCase())) {
+                continue;
+            }
+            if (BUILTIN_CHAT_WORDS.has(normalized) || BUILTIN_CHAT_WORDS.has(word.toLowerCase())) {
                 continue;
             }
             if (this.extraWords.has(normalized) || this.extraWords.has(word.toLowerCase())) {

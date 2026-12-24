@@ -496,6 +496,49 @@ async function runTests() {
         assert.strictEqual(ai.proofreadLocal(' soluton ', config).fixedText, ' solution ');
     });
 
+    await test('Common chat & dev words like "ok" are never falsely flagged or changed to "of"', () => {
+        for (const valid of ['ok', 'Ok', 'OK', 'ok fix this', 'bro ok', 'codex', 'antigravity', 'vscode', 'ui', 'ux', 'api']) {
+            const errs = engine.findMisspellings(valid, config);
+            assert.strictEqual(errs.length, 0, `Expected 0 misspellings for "${valid}", got: ${JSON.stringify(errs.map(e => e.word))}`);
+            assert.strictEqual(ai.proofreadLocal(valid, config).fixedText, valid);
+        }
+    });
+
+    await test('replaceCapturedSegment cleanly replaces full or partial selections without duplicating text', () => {
+        const Module = require('module');
+        const origLoad = Module._load;
+        Module._load = function (request, parent, isMain) {
+            if (request === 'vscode') return {};
+            return origLoad.apply(this, arguments);
+        };
+        let replaceCapturedSegment;
+        try {
+            ({ replaceCapturedSegment } = require('../out/selectionCapture'));
+        } finally {
+            Module._load = origLoad;
+        }
+        // Full sentence replacement (Codex collapsed selection)
+        assert.deepStrictEqual(
+            replaceCapturedSegment('fixx the bug in codex', 'fixx the bug in codex', 'fix the bug in codex'),
+            { text: 'fix the bug in codex', matched: true }
+        );
+        // Single selected word inside a sentence
+        assert.deepStrictEqual(
+            replaceCapturedSegment('please fixx this bug', 'fixx', 'fix'),
+            { text: 'please fix this bug', matched: true }
+        );
+        // Whole-word boundary protection ("ok" must not replace inside "book")
+        assert.deepStrictEqual(
+            replaceCapturedSegment('read the book ok', 'ok', 'okay'),
+            { text: 'read the book okay', matched: true }
+        );
+        // CRLF normalization on multi-line prompts
+        assert.deepStrictEqual(
+            replaceCapturedSegment('line one\r\nfixx this\r\nline three', 'fixx this', 'fix this'),
+            { text: 'line one\nfix this\nline three', matched: true }
+        );
+    });
+
     console.log(`\n==================================================`);
     console.log(`📊 Benchmark Summary: ${passed} Passed, ${failed} Failed`);
     console.log(`==================================================\n`);

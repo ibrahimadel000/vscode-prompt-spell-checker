@@ -21,6 +21,7 @@ export class PromptCheckerPanel {
     private _onDictionaryChanged?: () => void;
     private _disposables: vscode.Disposable[] = [];
     private _currentText: string = '';
+    private _initialCapturedText: string = '';
     private _targetEditor: vscode.TextEditor | undefined;
     private _targetRange: vscode.Range | undefined;
     private _origin: string | undefined;
@@ -117,6 +118,7 @@ export class PromptCheckerPanel {
         this._aiProofreader = aiProofreader;
         this._onDictionaryChanged = onDictionaryChanged;
         this._currentText = initialText;
+        this._initialCapturedText = initialText;
         this._targetEditor = targetEditor;
         this._targetRange = targetRange;
         this._origin = origin;
@@ -206,6 +208,7 @@ export class PromptCheckerPanel {
                             const savedViewColumn = this._previousViewColumn;
                             const savedFocusTarget = this._focusTarget;
                             const savedCaptureMode = this._captureMode;
+                            const savedOriginalText = this._initialCapturedText || originalText;
 
                             this.dispose();
                             await new Promise(resolve => setTimeout(resolve, 120));
@@ -223,7 +226,7 @@ export class PromptCheckerPanel {
                                 await SelectionCapture.pasteToOS(45, false, savedFocusTarget, savedCaptureMode);
                                 vscode.window.setStatusBarMessage('⚡ Fixed & pasted in editor!', 4000);
                             } else {
-                                await SelectionCapture.pasteToChat(savedOrigin, 45, false, config.pasteDelayMs ?? 220, savedViewColumn, savedFocusTarget, savedCaptureMode);
+                                await SelectionCapture.pasteToChat(savedOrigin, 45, false, config.pasteDelayMs ?? 220, savedViewColumn, savedFocusTarget, savedCaptureMode, savedOriginalText, cleanText);
                                 vscode.window.setStatusBarMessage('⚡ Fixed & pasted back into chat!', 4000);
                             }
                         } catch (err) {
@@ -344,6 +347,7 @@ export class PromptCheckerPanel {
 
     public setText(text: string, targetEditor?: vscode.TextEditor, targetRange?: vscode.Range, origin?: string, previousViewColumn?: vscode.ViewColumn, focusTarget?: string, captureMode?: 'selection' | 'line' | 'none') {
         this._currentText = text;
+        this._initialCapturedText = text;
         this._targetEditor = targetEditor;
         this._targetRange = targetRange;
         this._origin = origin;

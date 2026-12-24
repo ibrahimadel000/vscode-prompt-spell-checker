@@ -2,7 +2,7 @@
   "name": "ai-chat-spell-assistant",
   "displayName": "AI Chat Spell Assistant",
   "description": "Instant typo & spell fixer for AI chats (Antigravity, Cursor, Codex & VS Code AI Chat).",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "publisher": "ibrahim-adel",
   "icon": "assets/icon.png",
   "license": "MIT",
